@@ -34,6 +34,9 @@ func main() {
 		&models.VaultSensorData{},
 		&models.VaultStatus{},
 		&models.VaultBalanceLog{},
+		&models.TransportVehicle{},
+		&models.GpsTrack{},
+		&models.DualAuthRecord{},
 		&models.Allocation{},
 		&models.Alert{},
 	)
@@ -48,13 +51,17 @@ func main() {
 
 	stateMachine := services.NewStateMachine()
 	alertEngine := services.NewAlertEngine(stateMachine, wsHub)
-	allocationSvc := services.NewAllocationService(stateMachine, alertEngine)
+	dualAuthSvc := services.NewDualAuthService()
+	allocationSvc := services.NewAllocationService(stateMachine, alertEngine, dualAuthSvc)
+	transportSvc := services.NewTransportService()
 
 	branchHandler := handlers.NewBranchHandler()
 	vaultHandler := handlers.NewVaultHandler(stateMachine, allocationSvc)
 	allocationHandler := handlers.NewAllocationHandler(allocationSvc)
 	dashboardHandler := handlers.NewDashboardHandler(allocationSvc, alertEngine)
 	alertHandler := handlers.NewAlertHandler(alertEngine)
+	transportHandler := handlers.NewTransportHandler(transportSvc)
+	dualAuthHandler := handlers.NewDualAuthHandler(dualAuthSvc)
 
 	r := gin.Default()
 	r.Use(middleware.CORS())
@@ -99,6 +106,24 @@ func main() {
 			alerts.GET("", alertHandler.GetAlerts)
 			alerts.GET("/active", alertHandler.GetActiveAlerts)
 			alerts.PUT("/:id/resolve", alertHandler.ResolveAlert)
+		}
+
+		transport := api.Group("/transport")
+		{
+			transport.GET("/vehicles", transportHandler.GetVehicles)
+			transport.POST("/vehicles", transportHandler.CreateVehicle)
+			transport.POST("/gps", transportHandler.ReportGps)
+			transport.GET("/gps/:vehicleId", transportHandler.GetGpsTracks)
+			transport.POST("/dispatch", transportHandler.DispatchVehicle)
+			transport.PUT("/vehicles/:vehicleId/arrive", transportHandler.MarkArrived)
+			transport.GET("/vehicles/:vehicleId/check-arrival", transportHandler.CheckArrival)
+		}
+
+		dualAuth := api.Group("/dual-auth")
+		{
+			dualAuth.POST("/init", dualAuthHandler.InitDualAuth)
+			dualAuth.POST("/verify", dualAuthHandler.VerifyPerson)
+			dualAuth.GET("/status/:allocationId", dualAuthHandler.GetDualAuthStatus)
 		}
 	}
 

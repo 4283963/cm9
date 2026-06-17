@@ -19,12 +19,14 @@ var ErrOptimisticLockConflict = errors.New("金库余额更新冲突：乐观锁
 type AllocationService struct {
 	stateMachine *StateMachine
 	alertEngine  *AlertEngine
+	dualAuthSvc  *DualAuthService
 }
 
-func NewAllocationService(sm *StateMachine, ae *AlertEngine) *AllocationService {
+func NewAllocationService(sm *StateMachine, ae *AlertEngine, das *DualAuthService) *AllocationService {
 	return &AllocationService{
 		stateMachine: sm,
 		alertEngine:  ae,
+		dualAuthSvc:  das,
 	}
 }
 
@@ -153,6 +155,11 @@ func (s *AllocationService) CreateAllocation(alloc *models.Allocation) error {
 		if alloc.ScheduledDate.IsZero() {
 			alloc.ScheduledDate = time.Now()
 		}
+		if alloc.NeedsDualAuth() {
+			alloc.VerificationStatus = "待验证"
+		} else {
+			alloc.VerificationStatus = "无需验证"
+		}
 
 		if err := tx.Create(alloc).Error; err != nil {
 			return err
@@ -173,8 +180,12 @@ func (s *AllocationService) ApproveAllocation(id string) error {
 			return errors.New("只有待审批的调拨可以审批")
 		}
 
-		alloc.Status = "已审批"
+		alloc.Status = "在途"
 		alloc.UpdatedAt = time.Now()
+
+		if alloc.NeedsDualAuth() {
+			alloc.VerificationStatus = "待验证"
+		}
 
 		if err := tx.Save(&alloc).Error; err != nil {
 			return err
@@ -197,8 +208,12 @@ func (s *AllocationService) CompleteAllocation(id string) error {
 			return err
 		}
 
-		if alloc.Status != "已审批" && alloc.Status != "在途" {
-			return errors.New("只有已审批或在途的调拨可以完成")
+		if alloc.Status != "在途" {
+			return errors.New("只有在途的调拨可以完成")
+		}
+
+		if alloc.NeedsDualAuth() && alloc.VerificationStatus != "已验证" {
+			return errors.New("该调拨单尚未通过双人密钥验证，无法完成入库")
 		}
 
 		vaultStatus, err := s.lockVaultStatus(tx)

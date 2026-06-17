@@ -44,4 +44,16 @@ export const getBranchRanking = (params) => http.get('/dashboard/ranking', { par
 export const getAlerts = (params) => http.get('/alerts', { params })
 export const resolveAlert = (id) => http.put(`/alerts/${id}/resolve`)
 
+export const getVehicles = () => http.get('/transport/vehicles')
+export const createVehicle = (data) => http.post('/transport/vehicles', data)
+export const reportGps = (data) => http.post('/transport/gps', data)
+export const getGpsTracks = (vehicleId, params) => http.get(`/transport/gps/${vehicleId}`, { params })
+export const dispatchVehicle = (data) => http.post('/transport/dispatch', data)
+export const markVehicleArrived = (vehicleId) => http.put(`/transport/vehicles/${vehicleId}/arrive`)
+export const checkVehicleArrival = (vehicleId, params) => http.get(`/transport/vehicles/${vehicleId}/check-arrival`, { params })
+
+export const initDualAuth = (data) => http.post('/dual-auth/init', data)
+export const verifyPerson = (data) => http.post('/dual-auth/verify', data)
+export const getDualAuthStatus = (allocationId) => http.get(`/dual-auth/status/${allocationId}`)
+
 export default http
