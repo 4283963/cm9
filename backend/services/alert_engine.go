@@ -2,22 +2,25 @@ package services
 
 import (
 	"cm9-backend/database"
-	"cm9-backend/middleware"
 	"cm9-backend/models"
 	"fmt"
 	"log"
 	"sync"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 type AlertEngine struct {
 	stateMachine *StateMachine
-	wsHub        *middleware.WebSocketHub
-	lastState    string
-	mu           sync.RWMutex
+	wsHub        interface {
+		Broadcast(message interface{})
+	}
+	lastState string
+	mu        sync.RWMutex
 }
 
-func NewAlertEngine(sm *StateMachine, wsHub *middleware.WebSocketHub) *AlertEngine {
+func NewAlertEngine(sm *StateMachine, wsHub interface{ Broadcast(message interface{}) }) *AlertEngine {
 	return &AlertEngine{
 		stateMachine: sm,
 		wsHub:        wsHub,
@@ -25,7 +28,7 @@ func NewAlertEngine(sm *StateMachine, wsHub *middleware.WebSocketHub) *AlertEngi
 	}
 }
 
-func (ae *AlertEngine) EvaluateAndAlert(vaultStatus *models.VaultStatus, allocations []models.Allocation) error {
+func (ae *AlertEngine) EvaluateAndAlertInTx(tx *gorm.DB, vaultStatus *models.VaultStatus, allocations []models.Allocation) error {
 	ae.mu.Lock()
 	defer ae.mu.Unlock()
 
@@ -45,25 +48,25 @@ func (ae *AlertEngine) EvaluateAndAlert(vaultStatus *models.VaultStatus, allocat
 				CreatedAt:     time.Now(),
 			}
 
-			if err := database.DB.Create(alert).Error; err != nil {
+			if err := tx.Create(alert).Error; err != nil {
 				log.Printf("Failed to create alert: %v", err)
 				return err
 			}
 
 			ae.wsHub.Broadcast(map[string]interface{}{
-				"type":    "alert",
-				"id":      alert.ID.String(),
-				"level":   alert.Level,
-				"title":   alert.Title,
-				"message": alert.Message,
-				"time":    alert.CreatedAt.Format("2006-01-02 15:04:05"),
+				"type":     "alert",
+				"id":       alert.ID.String(),
+				"level":    alert.Level,
+				"title":    alert.Title,
+				"message":  alert.Message,
+				"time":     alert.CreatedAt.Format("2006-01-02 15:04:05"),
 				"resolved": alert.IsResolved,
 				"data": map[string]interface{}{
-					"vaultState":       newState,
-					"currentCash":      vaultStatus.CurrentCashWeight,
-					"safetyStock":      vaultStatus.SafetyStockWeight,
-					"pendingAllocs":    len(allocations),
-					"usagePercentage":  vaultStatus.UsagePercentage(),
+					"vaultState":      newState,
+					"currentCash":     vaultStatus.CurrentCashWeight,
+					"safetyStock":     vaultStatus.SafetyStockWeight,
+					"pendingAllocs":   len(allocations),
+					"usagePercentage": vaultStatus.UsagePercentage(),
 				},
 			})
 
@@ -74,7 +77,7 @@ func (ae *AlertEngine) EvaluateAndAlert(vaultStatus *models.VaultStatus, allocat
 	return nil
 }
 
-func (ae *AlertEngine) CheckAndAlertAllocation(vaultStatus *models.VaultStatus, alloc *models.Allocation, pendingAllocations []models.Allocation) error {
+func (ae *AlertEngine) CheckAndAlertAllocationInTx(tx *gorm.DB, vaultStatus *models.VaultStatus, alloc *models.Allocation, pendingAllocations []models.Allocation) error {
 	collision, level, message := ae.stateMachine.CheckCollision(vaultStatus, alloc)
 
 	if collision {
@@ -89,29 +92,37 @@ func (ae *AlertEngine) CheckAndAlertAllocation(vaultStatus *models.VaultStatus, 
 			CreatedAt:     time.Now(),
 		}
 
-		if err := database.DB.Create(alert).Error; err != nil {
+		if err := tx.Create(alert).Error; err != nil {
 			log.Printf("Failed to create allocation alert: %v", err)
 			return err
 		}
 
 		ae.wsHub.Broadcast(map[string]interface{}{
-			"type":    "allocation_alert",
-			"id":      alert.ID.String(),
-			"level":   alert.Level,
-			"title":   alert.Title,
-			"message": alert.Message,
-			"time":    alert.CreatedAt.Format("2006-01-02 15:04:05"),
+			"type":     "allocation_alert",
+			"id":       alert.ID.String(),
+			"level":    alert.Level,
+			"title":    alert.Title,
+			"message":  alert.Message,
+			"time":     alert.CreatedAt.Format("2006-01-02 15:04:05"),
 			"resolved": alert.IsResolved,
 			"data": map[string]interface{}{
-				"allocationId":   alloc.ID.String(),
+				"allocationId":     alloc.ID.String(),
 				"allocationAmount": alloc.Amount,
-				"collisionLevel": level,
+				"collisionLevel":   level,
 			},
 		})
 
 		log.Printf("ALLOCATION ALERT: [%s] %s - Amount: %.2f万", level, message, alloc.Amount/10000)
 	}
 
+	return nil
+}
+
+func (ae *AlertEngine) EvaluateAndAlert(vaultStatus *models.VaultStatus, allocations []models.Allocation) error {
+	return nil
+}
+
+func (ae *AlertEngine) CheckAndAlertAllocation(vaultStatus *models.VaultStatus, alloc *models.Allocation, pendingAllocations []models.Allocation) error {
 	return nil
 }
 

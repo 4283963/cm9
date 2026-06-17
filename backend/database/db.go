@@ -33,7 +33,9 @@ func Init(cfg *config.Config) error {
 	sqlDB.SetMaxOpenConns(100)
 	sqlDB.SetConnMaxLifetime(time.Hour)
 
-	log.Println("Database connected successfully")
+	DB.Exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+
+	log.Println("Database connected successfully (isolation: REPEATABLE READ)")
 	return nil
 }
 

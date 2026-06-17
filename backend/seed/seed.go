@@ -89,6 +89,7 @@ func initVaultStatus() {
 		WarningThresholdRatio:  0.3,
 		CriticalThresholdRatio: 0.2,
 		State:                  "正常",
+		Version:                0,
 		CreatedAt:              time.Now(),
 		UpdatedAt:              time.Now(),
 	}

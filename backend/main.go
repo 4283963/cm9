@@ -33,6 +33,7 @@ func main() {
 		&models.CashPosition{},
 		&models.VaultSensorData{},
 		&models.VaultStatus{},
+		&models.VaultBalanceLog{},
 		&models.Allocation{},
 		&models.Alert{},
 	)

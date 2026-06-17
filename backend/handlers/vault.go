@@ -4,30 +4,54 @@ import (
 	"cm9-backend/database"
 	"cm9-backend/models"
 	"cm9-backend/services"
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
+const vaultMaxRetries = 10
+
 type VaultHandler struct {
-	stateMachine *services.StateMachine
+	stateMachine  *services.StateMachine
 	allocationSvc *services.AllocationService
 }
 
 func NewVaultHandler(sm *services.StateMachine, as *services.AllocationService) *VaultHandler {
 	return &VaultHandler{
-		stateMachine: sm,
+		stateMachine:  sm,
 		allocationSvc: as,
 	}
 }
 
+func retryVaultTx(fn func(tx *gorm.DB) error) error {
+	var lastErr error
+	for i := 0; i < vaultMaxRetries; i++ {
+		err := database.DB.Transaction(fn)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, services.ErrOptimisticLockConflict) {
+			lastErr = err
+			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+			continue
+		}
+		return err
+	}
+	return fmt.Errorf("重试%d次后仍失败: %w", vaultMaxRetries, lastErr)
+}
+
 func (h *VaultHandler) ReportSensorData(c *gin.Context) {
 	var req struct {
-		SensorID     string    `json:"sensorId" binding:"required"`
-		CashWeight   float64   `json:"cashWeight"`
-		TailBoxCount int       `json:"tailBoxCount"`
-		RecordedAt   string    `json:"recordedAt"`
+		SensorID     string  `json:"sensorId" binding:"required"`
+		CashWeight   float64 `json:"cashWeight"`
+		TailBoxCount int     `json:"tailBoxCount"`
+		RecordedAt   string  `json:"recordedAt"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -50,13 +74,25 @@ func (h *VaultHandler) ReportSensorData(c *gin.Context) {
 		CreatedAt:    time.Now(),
 	}
 
-	if err := database.DB.Create(sensorData).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": err.Error(), "data": nil})
-		return
-	}
+	txErr := retryVaultTx(func(tx *gorm.DB) error {
+		if err := tx.Create(sensorData).Error; err != nil {
+			return err
+		}
 
-	var vaultStatus models.VaultStatus
-	if err := database.DB.Order("created_at DESC").First(&vaultStatus).Error; err == nil {
+		if req.CashWeight <= 0 && req.TailBoxCount <= 0 {
+			return nil
+		}
+
+		var vaultStatus models.VaultStatus
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Order("created_at DESC").First(&vaultStatus).Error; err != nil {
+			return err
+		}
+
+		beforeCash := vaultStatus.CurrentCashWeight
+		beforeTailBox := vaultStatus.CurrentTailBoxCount
+		versionBefore := vaultStatus.Version
+
 		if req.CashWeight > 0 {
 			vaultStatus.CurrentCashWeight = req.CashWeight
 		}
@@ -64,12 +100,55 @@ func (h *VaultHandler) ReportSensorData(c *gin.Context) {
 			vaultStatus.CurrentTailBoxCount = req.TailBoxCount
 		}
 		vaultStatus.UpdatedAt = time.Now()
+		vaultStatus.Version++
 
-		pendingAllocs, _ := h.allocationSvc.GetPendingAllocations()
+		var pendingAllocs []models.Allocation
+		tx.Where("status IN ?", []string{"待审批", "已审批", "在途"}).Find(&pendingAllocs)
 		newState := h.stateMachine.EvaluateState(&vaultStatus, pendingAllocs)
 		vaultStatus.State = newState
 
-		database.DB.Save(&vaultStatus)
+		result := tx.Model(&models.VaultStatus{}).
+			Where("id = ? AND version = ?", vaultStatus.ID, versionBefore).
+			Updates(map[string]interface{}{
+				"current_cash_weight":    vaultStatus.CurrentCashWeight,
+				"current_tail_box_count": vaultStatus.CurrentTailBoxCount,
+				"state":                  vaultStatus.State,
+				"version":                vaultStatus.Version,
+				"updated_at":             vaultStatus.UpdatedAt,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return services.ErrOptimisticLockConflict
+		}
+
+		deltaCash := vaultStatus.CurrentCashWeight - beforeCash
+		deltaTailBox := vaultStatus.CurrentTailBoxCount - beforeTailBox
+
+		balanceLog := &models.VaultBalanceLog{
+			ID:                 uuid.New(),
+			ChangeType:         "传感器同步",
+			BeforeCashWeight:   beforeCash,
+			AfterCashWeight:    vaultStatus.CurrentCashWeight,
+			DeltaCashWeight:    deltaCash,
+			BeforeTailBoxCount: beforeTailBox,
+			AfterTailBoxCount:  vaultStatus.CurrentTailBoxCount,
+			DeltaTailBoxCount:  deltaTailBox,
+			VaultVersionBefore: versionBefore,
+			VaultVersionAfter:  vaultStatus.Version,
+			CreatedAt:          time.Now(),
+		}
+		if err := tx.Create(balanceLog).Error; err != nil {
+			return err
+		}
+
+		return nil
+	})
+
+	if txErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": txErr.Error(), "data": nil})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "传感器数据上报成功", "data": sensorData})
@@ -88,7 +167,7 @@ func (h *VaultHandler) GetVaultStatus(c *gin.Context) {
 	safetyBuffer := h.stateMachine.GetSafetyBuffer(&vaultStatus, pendingAllocs)
 
 	c.JSON(http.StatusOK, gin.H{
-		"code": 0,
+		"code":    0,
 		"message": "success",
 		"data": gin.H{
 			"id":                     vaultStatus.ID,
@@ -108,6 +187,7 @@ func (h *VaultHandler) GetVaultStatus(c *gin.Context) {
 			"pendingAllocationCount": len(pendingAllocs),
 			"currentAmount":          vaultStatus.CurrentCashWeight / 10000,
 			"totalAmount":            vaultStatus.TotalCapacity / 10000,
+			"version":                vaultStatus.Version,
 			"updatedAt":              vaultStatus.UpdatedAt,
 		},
 	})
@@ -127,25 +207,28 @@ func (h *VaultHandler) UpdateVaultStatus(c *gin.Context) {
 		return
 	}
 
-	var vaultStatus models.VaultStatus
-	if err := database.DB.Order("created_at DESC").First(&vaultStatus).Error; err != nil {
-		vaultStatus = models.VaultStatus{
-			TotalCapacity:         req.TotalCapacity,
-			CurrentCashWeight:     0,
-			CurrentTailBoxCount:   0,
-			SafetyStockWeight:     req.SafetyStockWeight,
-			SafetyTailBoxCount:    req.SafetyTailBoxCount,
-			WarningThresholdRatio: req.WarningThresholdRatio,
-			CriticalThresholdRatio: req.CriticalThresholdRatio,
-			State:                 "正常",
-			CreatedAt:             time.Now(),
-			UpdatedAt:             time.Now(),
+	txErr := retryVaultTx(func(tx *gorm.DB) error {
+		var vaultStatus models.VaultStatus
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Order("created_at DESC").First(&vaultStatus).Error; err != nil {
+			vaultStatus = models.VaultStatus{
+				TotalCapacity:          req.TotalCapacity,
+				CurrentCashWeight:      0,
+				CurrentTailBoxCount:    0,
+				SafetyStockWeight:      req.SafetyStockWeight,
+				SafetyTailBoxCount:     req.SafetyTailBoxCount,
+				WarningThresholdRatio:  req.WarningThresholdRatio,
+				CriticalThresholdRatio: req.CriticalThresholdRatio,
+				State:                  "正常",
+				Version:                0,
+				CreatedAt:              time.Now(),
+				UpdatedAt:              time.Now(),
+			}
+			return tx.Create(&vaultStatus).Error
 		}
-		if err := database.DB.Create(&vaultStatus).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": err.Error(), "data": nil})
-			return
-		}
-	} else {
+
+		versionBefore := vaultStatus.Version
+
 		if req.TotalCapacity > 0 {
 			vaultStatus.TotalCapacity = req.TotalCapacity
 		}
@@ -162,18 +245,41 @@ func (h *VaultHandler) UpdateVaultStatus(c *gin.Context) {
 			vaultStatus.CriticalThresholdRatio = req.CriticalThresholdRatio
 		}
 		vaultStatus.UpdatedAt = time.Now()
+		vaultStatus.Version++
 
-		pendingAllocs, _ := h.allocationSvc.GetPendingAllocations()
+		var pendingAllocs []models.Allocation
+		tx.Where("status IN ?", []string{"待审批", "已审批", "在途"}).Find(&pendingAllocs)
 		newState := h.stateMachine.EvaluateState(&vaultStatus, pendingAllocs)
 		vaultStatus.State = newState
 
-		if err := database.DB.Save(&vaultStatus).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": err.Error(), "data": nil})
-			return
+		result := tx.Model(&models.VaultStatus{}).
+			Where("id = ? AND version = ?", vaultStatus.ID, versionBefore).
+			Updates(map[string]interface{}{
+				"total_capacity":           vaultStatus.TotalCapacity,
+				"safety_stock_weight":      vaultStatus.SafetyStockWeight,
+				"safety_tail_box_count":    vaultStatus.SafetyTailBoxCount,
+				"warning_threshold_ratio":  vaultStatus.WarningThresholdRatio,
+				"critical_threshold_ratio": vaultStatus.CriticalThresholdRatio,
+				"state":                    vaultStatus.State,
+				"version":                  vaultStatus.Version,
+				"updated_at":               vaultStatus.UpdatedAt,
+			})
+		if result.Error != nil {
+			return result.Error
 		}
+		if result.RowsAffected == 0 {
+			return services.ErrOptimisticLockConflict
+		}
+
+		return nil
+	})
+
+	if txErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": txErr.Error(), "data": nil})
+		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "更新成功", "data": vaultStatus})
+	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "更新成功", "data": nil})
 }
 
 func (h *VaultHandler) GetSensorHistory(c *gin.Context) {

@@ -4,8 +4,17 @@ import (
 	"cm9-backend/database"
 	"cm9-backend/models"
 	"errors"
+	"fmt"
 	"time"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+const maxRetries = 10
+
+var ErrOptimisticLockConflict = errors.New("金库余额更新冲突：乐观锁版本不匹配")
 
 type AllocationService struct {
 	stateMachine *StateMachine
@@ -19,115 +28,241 @@ func NewAllocationService(sm *StateMachine, ae *AlertEngine) *AllocationService 
 	}
 }
 
-func (s *AllocationService) CreateAllocation(alloc *models.Allocation) error {
+func (s *AllocationService) lockVaultStatus(tx *gorm.DB) (*models.VaultStatus, error) {
 	var vaultStatus models.VaultStatus
-	if err := database.DB.Order("created_at DESC").First(&vaultStatus).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Order("created_at DESC").First(&vaultStatus).Error; err != nil {
+		return nil, err
+	}
+	return &vaultStatus, nil
+}
+
+func (s *AllocationService) updateVaultWithOptimisticLock(tx *gorm.DB, vaultStatus *models.VaultStatus, deltaCash float64, deltaTailBox int, changeType string, allocationID *uuid.UUID) error {
+	beforeCash := vaultStatus.CurrentCashWeight
+	beforeTailBox := vaultStatus.CurrentTailBoxCount
+	versionBefore := vaultStatus.Version
+
+	vaultStatus.CurrentCashWeight += deltaCash
+	vaultStatus.CurrentTailBoxCount += deltaTailBox
+	vaultStatus.UpdatedAt = time.Now()
+	vaultStatus.Version++
+
+	result := tx.Model(&models.VaultStatus{}).
+		Where("id = ? AND version = ?", vaultStatus.ID, versionBefore).
+		Updates(map[string]interface{}{
+			"current_cash_weight":    vaultStatus.CurrentCashWeight,
+			"current_tail_box_count": vaultStatus.CurrentTailBoxCount,
+			"state":                  vaultStatus.State,
+			"version":                vaultStatus.Version,
+			"updated_at":             vaultStatus.UpdatedAt,
+		})
+
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrOptimisticLockConflict
+	}
+
+	balanceLog := &models.VaultBalanceLog{
+		ID:                 uuid.New(),
+		AllocationID:       allocationID,
+		ChangeType:         changeType,
+		BeforeCashWeight:   beforeCash,
+		AfterCashWeight:    vaultStatus.CurrentCashWeight,
+		DeltaCashWeight:    deltaCash,
+		BeforeTailBoxCount: beforeTailBox,
+		AfterTailBoxCount:  vaultStatus.CurrentTailBoxCount,
+		DeltaTailBoxCount:  deltaTailBox,
+		VaultVersionBefore: versionBefore,
+		VaultVersionAfter:  vaultStatus.Version,
+		CreatedAt:          time.Now(),
+	}
+	if err := tx.Create(balanceLog).Error; err != nil {
+		return fmt.Errorf("写入余额流水失败: %w", err)
+	}
+
+	return nil
+}
+
+func (s *AllocationService) reevaluateInTx(tx *gorm.DB, vaultStatus *models.VaultStatus) error {
+	var pendingAllocs []models.Allocation
+	if err := tx.Where("status IN ?", []string{"待审批", "已审批", "在途"}).
+		Find(&pendingAllocs).Error; err != nil {
 		return err
 	}
 
-	pendingAllocs, err := s.GetPendingAllocations()
-	if err != nil {
-		return err
-	}
+	newState := s.stateMachine.EvaluateState(vaultStatus, pendingAllocs)
+	vaultStatus.State = newState
 
-	collision, level, msg := s.stateMachine.CheckCollision(&vaultStatus, alloc)
-	if collision {
-		s.alertEngine.CheckAndAlertAllocation(&vaultStatus, alloc, pendingAllocs)
-		if level == "紧急调拨" {
-			return errors.New("调拨冲突: " + msg)
+	return s.alertEngine.EvaluateAndAlertInTx(tx, vaultStatus, pendingAllocs)
+}
+
+func (s *AllocationService) retryTx(fn func(tx *gorm.DB) error) error {
+	var lastErr error
+	for i := 0; i < maxRetries; i++ {
+		err := database.DB.Transaction(fn)
+		if err == nil {
+			return nil
 		}
+		if errors.Is(err, ErrOptimisticLockConflict) {
+			lastErr = err
+			time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+			continue
+		}
+		return err
 	}
+	return fmt.Errorf("重试%d次后仍失败: %w", maxRetries, lastErr)
+}
 
-	alloc.CreatedAt = time.Now()
-	alloc.UpdatedAt = time.Now()
-	if alloc.Status == "" {
-		alloc.Status = "待审批"
-	}
-	if alloc.ScheduledDate.IsZero() {
-		alloc.ScheduledDate = time.Now()
-	}
+func (s *AllocationService) CreateAllocation(alloc *models.Allocation) error {
+	return s.retryTx(func(tx *gorm.DB) error {
+		vaultStatus, err := s.lockVaultStatus(tx)
+		if err != nil {
+			return err
+		}
 
-	return database.DB.Create(alloc).Error
+		var pendingAllocs []models.Allocation
+		if err := tx.Where("status IN ?", []string{"待审批", "已审批", "在途"}).
+			Find(&pendingAllocs).Error; err != nil {
+			return err
+		}
+
+		projectedCash := vaultStatus.CurrentCashWeight
+		for _, pa := range pendingAllocs {
+			projectedCash += pa.NetVaultImpact()
+		}
+		projectedCash += alloc.NetVaultImpact()
+
+		projectedVault := *vaultStatus
+		projectedVault.CurrentCashWeight = projectedCash
+
+		collision, level, msg := s.stateMachine.CheckCollision(&projectedVault, alloc)
+		if collision {
+			s.alertEngine.CheckAndAlertAllocationInTx(tx, vaultStatus, alloc, pendingAllocs)
+			if level == "紧急调拨" {
+				return errors.New("调拨冲突: " + msg)
+			}
+		}
+
+		alloc.CreatedAt = time.Now()
+		alloc.UpdatedAt = time.Now()
+		if alloc.Status == "" {
+			alloc.Status = "待审批"
+		}
+		if alloc.ScheduledDate.IsZero() {
+			alloc.ScheduledDate = time.Now()
+		}
+
+		if err := tx.Create(alloc).Error; err != nil {
+			return err
+		}
+
+		return s.reevaluateInTx(tx, vaultStatus)
+	})
 }
 
 func (s *AllocationService) ApproveAllocation(id string) error {
-	var alloc models.Allocation
-	if err := database.DB.Where("id = ?", id).First(&alloc).Error; err != nil {
-		return err
-	}
+	return s.retryTx(func(tx *gorm.DB) error {
+		var alloc models.Allocation
+		if err := tx.Where("id = ?", id).First(&alloc).Error; err != nil {
+			return err
+		}
 
-	if alloc.Status != "待审批" {
-		return errors.New("只有待审批的调拨可以审批")
-	}
+		if alloc.Status != "待审批" {
+			return errors.New("只有待审批的调拨可以审批")
+		}
 
-	alloc.Status = "已审批"
-	alloc.UpdatedAt = time.Now()
+		alloc.Status = "已审批"
+		alloc.UpdatedAt = time.Now()
 
-	if err := database.DB.Save(&alloc).Error; err != nil {
-		return err
-	}
+		if err := tx.Save(&alloc).Error; err != nil {
+			return err
+		}
 
-	return s.reevaluateVaultState()
+		vaultStatus, err := s.lockVaultStatus(tx)
+		if err != nil {
+			return err
+		}
+
+		return s.reevaluateInTx(tx, vaultStatus)
+	})
 }
 
 func (s *AllocationService) CompleteAllocation(id string) error {
-	var alloc models.Allocation
-	if err := database.DB.Where("id = ?", id).First(&alloc).Error; err != nil {
-		return err
-	}
+	return s.retryTx(func(tx *gorm.DB) error {
+		var alloc models.Allocation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", id).First(&alloc).Error; err != nil {
+			return err
+		}
 
-	if alloc.Status != "已审批" && alloc.Status != "在途" {
-		return errors.New("只有已审批或在途的调拨可以完成")
-	}
+		if alloc.Status != "已审批" && alloc.Status != "在途" {
+			return errors.New("只有已审批或在途的调拨可以完成")
+		}
 
-	var vaultStatus models.VaultStatus
-	if err := database.DB.Order("created_at DESC").First(&vaultStatus).Error; err != nil {
-		return err
-	}
+		vaultStatus, err := s.lockVaultStatus(tx)
+		if err != nil {
+			return err
+		}
 
-	impact := alloc.NetVaultImpact()
-	vaultStatus.CurrentCashWeight += impact
-	if impact < 0 {
-		vaultStatus.CurrentTailBoxCount -= int(alloc.Amount / 100)
-	} else {
-		vaultStatus.CurrentTailBoxCount += int(alloc.Amount / 100)
-	}
-	vaultStatus.UpdatedAt = time.Now()
+		impact := alloc.NetVaultImpact()
+		deltaTailBox := 0
+		if impact < 0 {
+			deltaTailBox = -int(alloc.Amount / 100)
+		} else {
+			deltaTailBox = int(alloc.Amount / 100)
+		}
 
-	if err := database.DB.Save(&vaultStatus).Error; err != nil {
-		return err
-	}
+		changeType := "调拨完成"
+		if alloc.FromVault && !alloc.ToVault {
+			changeType = "金库调出"
+		} else if !alloc.FromVault && alloc.ToVault {
+			changeType = "网点缴存"
+		}
 
-	now := time.Now()
-	alloc.Status = "已完成"
-	alloc.CompletedAt = &now
-	alloc.UpdatedAt = now
+		if err := s.updateVaultWithOptimisticLock(tx, vaultStatus, impact, deltaTailBox, changeType, &alloc.ID); err != nil {
+			return err
+		}
 
-	if err := database.DB.Save(&alloc).Error; err != nil {
-		return err
-	}
+		now := time.Now()
+		alloc.Status = "已完成"
+		alloc.CompletedAt = &now
+		alloc.UpdatedAt = now
 
-	return s.reevaluateVaultState()
+		if err := tx.Save(&alloc).Error; err != nil {
+			return err
+		}
+
+		return s.reevaluateInTx(tx, vaultStatus)
+	})
 }
 
 func (s *AllocationService) CancelAllocation(id string) error {
-	var alloc models.Allocation
-	if err := database.DB.Where("id = ?", id).First(&alloc).Error; err != nil {
-		return err
-	}
+	return s.retryTx(func(tx *gorm.DB) error {
+		var alloc models.Allocation
+		if err := tx.Where("id = ?", id).First(&alloc).Error; err != nil {
+			return err
+		}
 
-	if alloc.Status == "已完成" {
-		return errors.New("已完成的调拨不能取消")
-	}
+		if alloc.Status == "已完成" {
+			return errors.New("已完成的调拨不能取消")
+		}
 
-	alloc.Status = "已取消"
-	alloc.UpdatedAt = time.Now()
+		alloc.Status = "已取消"
+		alloc.UpdatedAt = time.Now()
 
-	if err := database.DB.Save(&alloc).Error; err != nil {
-		return err
-	}
+		if err := tx.Save(&alloc).Error; err != nil {
+			return err
+		}
 
-	return s.reevaluateVaultState()
+		vaultStatus, err := s.lockVaultStatus(tx)
+		if err != nil {
+			return err
+		}
+
+		return s.reevaluateInTx(tx, vaultStatus)
+	})
 }
 
 func (s *AllocationService) GetPendingAllocations() ([]models.Allocation, error) {
@@ -188,26 +323,4 @@ func (s *AllocationService) CalculateNetDemand() (float64, float64, error) {
 	}
 
 	return totalIn, totalOut, nil
-}
-
-func (s *AllocationService) reevaluateVaultState() error {
-	var vaultStatus models.VaultStatus
-	if err := database.DB.Order("created_at DESC").First(&vaultStatus).Error; err != nil {
-		return err
-	}
-
-	pendingAllocs, err := s.GetPendingAllocations()
-	if err != nil {
-		return err
-	}
-
-	newState := s.stateMachine.EvaluateState(&vaultStatus, pendingAllocs)
-	vaultStatus.State = newState
-	vaultStatus.UpdatedAt = time.Now()
-
-	if err := database.DB.Save(&vaultStatus).Error; err != nil {
-		return err
-	}
-
-	return s.alertEngine.EvaluateAndAlert(&vaultStatus, pendingAllocs)
 }

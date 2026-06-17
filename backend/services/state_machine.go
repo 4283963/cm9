@@ -2,21 +2,15 @@ package services
 
 import (
 	"cm9-backend/models"
-	"sync"
 )
 
-type StateMachine struct {
-	mu sync.RWMutex
-}
+type StateMachine struct{}
 
 func NewStateMachine() *StateMachine {
 	return &StateMachine{}
 }
 
 func (sm *StateMachine) EvaluateState(current *models.VaultStatus, pendingAllocations []models.Allocation) string {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-
 	projectedCashWeight := current.CurrentCashWeight
 	for _, alloc := range pendingAllocations {
 		if alloc.Status == "待审批" || alloc.Status == "已审批" || alloc.Status == "在途" {
@@ -24,7 +18,6 @@ func (sm *StateMachine) EvaluateState(current *models.VaultStatus, pendingAlloca
 		}
 	}
 
-	availableCapacity := current.TotalCapacity - current.SafetyStockWeight
 	usageRatio := projectedCashWeight / current.TotalCapacity
 	safetyStockBuffer := projectedCashWeight - current.SafetyStockWeight
 
@@ -38,14 +31,10 @@ func (sm *StateMachine) EvaluateState(current *models.VaultStatus, pendingAlloca
 		return "预警"
 	}
 
-	_ = availableCapacity
 	return "正常"
 }
 
 func (sm *StateMachine) CheckCollision(current *models.VaultStatus, allocation *models.Allocation) (bool, string, string) {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-
 	projectedCashWeight := current.CurrentCashWeight + allocation.NetVaultImpact()
 	usageRatio := projectedCashWeight / current.TotalCapacity
 	safetyStockBuffer := projectedCashWeight - current.SafetyStockWeight
@@ -64,9 +53,6 @@ func (sm *StateMachine) CheckCollision(current *models.VaultStatus, allocation *
 }
 
 func (sm *StateMachine) CalculateProjectedCapacity(current *models.VaultStatus, pendingAllocations []models.Allocation) (float64, float64) {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-
 	projectedCashWeight := current.CurrentCashWeight
 	for _, alloc := range pendingAllocations {
 		if alloc.Status == "待审批" || alloc.Status == "已审批" || alloc.Status == "在途" {
